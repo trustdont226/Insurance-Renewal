@@ -140,20 +140,86 @@ def _merge(pages: list[dict]) -> dict:
 
 # ── Public entry point ────────────────────────────────────────────────────────
 
-def extract_insurance_data(pdf_path: str) -> dict:
-    """
-    Open a PDF, OCR every page, extract insurance fields.
-    Returns a single merged dict.
-    """
-    doc   = fitz.open(pdf_path)
-    pages = []
+MAX_OCR_PAGES = 50    # Cap how many pages we OCR — protects against runaway
+                      # processing on giant bundled PDFs. Tweak if needed.
 
-    for page in doc:
-        text = _ocr_page(page)
-        pages.append(_extract_fields(text))
+
+def extract_insurance_data(pdf_path: str) -> list[dict]:
+    """
+    Open a PDF, OCR up to MAX_OCR_PAGES pages, and return a LIST of customer
+    records. Each record represents one insurance renewal notice detected
+    inside the PDF. For a single-customer PDF the list has one entry; for a
+    bundle it has one entry per customer.
+
+    Detection rule: a new customer begins whenever a page contains a NEW
+    policy number that is different from the previous one. Pages without a
+    policy number are treated as continuation pages of the current customer.
+    """
+    doc = fitz.open(pdf_path)
+
+    pages_to_process = min(len(doc), MAX_OCR_PAGES)
+    print(f"[PDF] Processing {pages_to_process} of {len(doc)} pages...")
+
+    pages_data = []
+    for i in range(pages_to_process):
+        text   = _ocr_page(doc[i])
+        fields = _extract_fields(text)
+        pages_data.append(fields)
+        print(f"[PDF]   page {i+1}/{pages_to_process} done "
+              f"(policy={fields.get('policy_number')!r})")
 
     doc.close()
 
-    if not pages:
-        return {}
-    return _merge(pages)
+    if not pages_data:
+        return []
+
+    # Group consecutive pages that share a customer / policy number
+    groups = _group_pages_by_customer(pages_data)
+
+    # Merge fields within each group → one record per customer
+    records = [_merge(group) for group in groups]
+
+    # Drop empty records (no policy, no owner, no vehicle)
+    records = [
+        r for r in records
+        if r.get("policy_number") or r.get("owner_name") or r.get("vehicle_number")
+    ]
+
+    print(f"[PDF] Extracted {len(records)} customer record(s) from PDF")
+    return records
+
+
+def _group_pages_by_customer(pages_data: list[dict]) -> list[list[dict]]:
+    """
+    Group consecutive pages into customer chunks.
+
+    Rules:
+      - A page whose `policy_number` is new (different from the running policy)
+        starts a new group.
+      - A page with no `policy_number` is treated as continuation of the
+        current group.
+    """
+    if not pages_data:
+        return []
+
+    groups: list[list[dict]] = []
+    current_group: list[dict] = []
+    current_policy: str | None = None
+
+    for page in pages_data:
+        page_policy = page.get("policy_number")
+
+        if page_policy and page_policy != current_policy:
+            # New customer
+            if current_group:
+                groups.append(current_group)
+            current_group  = [page]
+            current_policy = page_policy
+        else:
+            # Same customer (or unknown — treat as continuation)
+            current_group.append(page)
+
+    if current_group:
+        groups.append(current_group)
+
+    return groups

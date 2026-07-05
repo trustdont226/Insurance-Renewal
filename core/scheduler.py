@@ -50,7 +50,8 @@ def run_scheduled_reminders():
         except (ValueError, TypeError):
             skipped.append(rec["id"])
             continue
-        if not (0 <= days <= reminder_days):
+        # Include overdue (negative days) AND records within the reminder window
+        if days > reminder_days:
             skipped.append(rec["id"])
             continue
 

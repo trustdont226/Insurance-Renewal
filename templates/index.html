@@ -529,12 +529,22 @@ async function uploadFiles(files) {
     const res = await fetch('/api/upload', { method: 'POST', body: formData });
     const results = await res.json();
 
-    let ok = 0, err = 0;
+    let okFiles = 0, totalCustomers = 0, err = 0;
     for (const r of results) {
-      if (r.success) { ok++; }
-      else { err++; showToast(`${r.filename}: ${r.error}`, 'error'); }
+      if (r.success) {
+        okFiles++;
+        totalCustomers += (r.count || 1);
+      } else {
+        err++;
+        showToast(`${r.filename}: ${r.error}`, 'error');
+      }
     }
-    if (ok) showToast(`${ok} record${ok > 1 ? 's' : ''} extracted successfully`, 'success');
+    if (okFiles) {
+      const msg = totalCustomers > okFiles
+        ? `${totalCustomers} customer records extracted from ${okFiles} PDF${okFiles > 1 ? 's' : ''}`
+        : `${totalCustomers} record${totalCustomers > 1 ? 's' : ''} extracted successfully`;
+      showToast(msg, 'success');
+    }
 
     // Reset file input
     document.getElementById('file-input').value = '';

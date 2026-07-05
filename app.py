@@ -10,6 +10,7 @@ Open:   http://localhost:5000
 
 import io
 import json
+import os
 from datetime import datetime
 
 from flask import Flask, jsonify, render_template, request, send_file
@@ -41,6 +42,7 @@ from core.whatsapp import DEFAULT_TEMPLATE, build_reminder_message, build_whatsa
 # ── App setup ────────────────────────────────────────────────────────────────
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 50 * 1024 * 1024   # 50 MB max upload
 CORS(app)
 
 init_db()
@@ -89,12 +91,17 @@ def index():
     return render_template("index.html")
 
 
+# Skip Supabase upload for PDFs larger than this size — keep OCR but avoid
+# the slow Supabase Storage upload (which can take many minutes on free tier).
+SUPABASE_UPLOAD_MAX_BYTES = 5 * 1024 * 1024   # 5 MB
+
+
 @app.route("/api/upload", methods=["POST"])
 def upload():
     """
     Accept one or more PDF files, extract insurance data, and persist:
       • OCR runs on a local temp copy
-      • PDF is uploaded to Supabase Storage (if configured)
+      • PDF is uploaded to Supabase Storage only if it's ≤ 5 MB
       • Temp copy is deleted afterwards
     """
     files = request.files.getlist("files")
@@ -116,26 +123,54 @@ def upload():
         storage_key = None
         try:
             if use_supabase:
+                print(f"[Upload] Saving temp for OCR: {file.filename}")
                 temp_path = save_pdf_temp(file, file.filename)
                 ocr_path  = temp_path
             else:
-                # Local-only fallback
                 ocr_path = save_pdf(file, file.filename)
 
-            data = extract_insurance_data(ocr_path)
-            data["pdf_filename"] = file.filename
+            print(f"[Upload] Running OCR on {file.filename}...")
+            records = extract_insurance_data(ocr_path)
+            print(f"[Upload] OCR done — found {len(records)} customer record(s)")
 
-            if use_supabase:
+            if not records:
+                results.append({
+                    "filename": file.filename,
+                    "success": False,
+                    "error": "No insurance data could be extracted from this PDF",
+                })
+                continue
+
+            # Only push small PDFs to Supabase Storage (large ones are too slow on free tier)
+            if use_supabase and temp_path:
                 try:
-                    storage_key = upload_to_supabase(temp_path, file.filename)
-                    data["pdf_storage_path"] = storage_key
+                    file_size = os.path.getsize(temp_path)
+                    if file_size <= SUPABASE_UPLOAD_MAX_BYTES:
+                        print(f"[Upload] Uploading {file.filename} to Supabase ({file_size/1024/1024:.1f} MB)...")
+                        storage_key = upload_to_supabase(temp_path, file.filename)
+                        print(f"[Upload] Supabase upload done.")
+                    else:
+                        print(f"[Upload] Skipping Supabase upload — file too large ({file_size/1024/1024:.1f} MB > 5 MB).")
                 except Exception as upload_err:
-                    # OCR succeeded — keep the data even if Supabase upload fails
                     print(f"[Storage] Upload failed for {file.filename}: {upload_err}")
 
-            record_id = insert_record(data)
-            data["id"] = record_id
-            results.append({"filename": file.filename, "success": True, "data": data})
+            # Insert one record per detected customer
+            saved_records = []
+            for data in records:
+                data["pdf_filename"] = file.filename
+                if storage_key:
+                    data["pdf_storage_path"] = storage_key
+                record_id = insert_record(data)
+                data["id"] = record_id
+                saved_records.append(data)
+
+            results.append({
+                "filename": file.filename,
+                "success":  True,
+                "count":    len(saved_records),
+                "records":  saved_records,
+                "data":     saved_records[0] if len(saved_records) == 1 else None,
+            })
 
         except Exception as exc:
             results.append({"filename": file.filename, "success": False,
@@ -221,7 +256,9 @@ def send_bulk():
             skipped.append({"id": rec_id, "reason": "invalid renewal date"})
             continue
 
-        if not (0 <= days <= get_reminder_days()):
+        # Include overdue (negative days) AND records within the reminder window.
+        # Skip only those whose renewal is still further out than reminder_days.
+        if days > get_reminder_days():
             skipped.append({"id": rec_id, "reason": f"{days} days away"})
             continue
 
@@ -524,7 +561,8 @@ def stats():
         try:
             renewal_dt = datetime.strptime(rec["renewal_date"], "%d/%m/%Y").date()
             days = (renewal_dt - today).days
-            if 0 <= days <= get_reminder_days():
+            # Count overdue + within reminder window
+            if days <= get_reminder_days():
                 due_soon += 1
         except (ValueError, TypeError):
             pass
